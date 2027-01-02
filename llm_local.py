@@ -405,8 +405,8 @@ class Local:
                         _save(self.saved)
                     return
         with self.lock:
-            if self._current(epoch) and self.spec and self.saved.get('model') != self.spec['id']:
-                self.saved['model'] = self.spec['id']
+            if self._current(epoch) and not strict_selected and 'model' in self.saved:
+                self.saved.pop('model', None)
                 _save(self.saved)
 
     def _check(self, p, spec=None, *, epoch=None):

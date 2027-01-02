@@ -1489,7 +1489,7 @@ class Setup:
                     except Exception:
                         threading.Thread(target=local.discover, daemon=True).start()
                 elif not next_model:
-                    threading.Thread(target=local.discover, daemon=True).start()
+                    threading.Thread(target=local.discover, daemon=True, name='local-ai-rediscover').start()
         return {'ok': True, 'freed_bytes': size, 'removed': m['id']}
 
     def delete_old(self, path):

@@ -682,11 +682,86 @@ class SetupManageModelSwitching(unittest.TestCase):
             # Now remove active E4B so ONLY oversized 26B remains: neither persisted state nor runtime selects oversized 26B
             rm_e4b = s.remove_ai('gemma-4-e4b')
             self.assertEqual(rm_e4b, {'ok': True, 'freed_bytes': len(self.b_e4b), 'removed': 'gemma-4-e4b'})
+            for t in list(threading.enumerate()):
+                if t.name == 'local-ai-rediscover':
+                    t.join(5)
             self.assertIsNone(s.current_info()['model'])
             self.assertEqual(s.current_info()['models'], ['gemma-4-26b-a4b'])
             self.assertIsNone(s._saved_library_model())
             self.assertIsNone(local.saved.get('model'))
             self.assertIsNone(local.status()['selected'])
+
+    def test_scheduled_rediscovery_with_only_oversized_model_keeps_saved_choice_clear_and_retains_warning(self):
+        # Install E2B (fits), E4B (fits), and 26B (oversized on 16 GB) with simulated --measure (no native inference)
+        (self.lib / 'models' / 'e2b.gguf').write_bytes(self.b_e2b)
+        (self.lib / 'models' / 'e4b.gguf').write_bytes(self.b_e4b)
+        p_26b = self.lib / 'models' / '26b.gguf'
+        p_26b.write_bytes(self.b_26b)
+
+        local, llm_mod = self._make_llm_module()
+        local.runner = Path('fake-runner')
+        local._started = True
+
+        def fake_measure(argv, **kw):
+            model_arg = Path(argv[argv.index('--model') + 1]).name
+            status = 'exceeds' if model_arg == '26b.gguf' else 'fits'
+            ev = {'ev': 'fit', 'status': status, 'ram_total': 16 * GiB,
+                  'device_bytes': 1, 'host_bytes': 1, 'memory': []}
+            return mock.Mock(stdout=json.dumps(ev, separators=(',', ':')).encode(), stderr=b'')
+
+        hw_16gb = {
+            'os': 'windows', 'arch': 'x64', 'ram_bytes': 16 * GiB, 'unified_memory': False, 'gpus': [],
+            'disks': [{'path': str(self.tmp), 'free_bytes': 100 * GiB, 'total_bytes': 500 * GiB}],
+        }
+        state_path = self.lib / 'derived' / 'llm' / 'state.json'
+        with (
+            mock.patch.object(llm_local.subprocess, 'run', fake_measure),
+            mock.patch.object(hardware, 'detect', return_value=hw_16gb),
+        ):
+            s = api.Setup('manage', self.settings, self.tmp, current=self.lib, manifest=self.mf, llm_local=llm_mod)
+            self.assertEqual(s.select_ai('gemma-4-e2b'), {'ok': True, 'model': 'gemma-4-e2b'})
+            for t in list(threading.enumerate()):
+                if t.name == 'local-ai-switch':
+                    t.join(5)
+            self.assertEqual((local.state, local.status()['selected'], local.status()['id']),
+                             ('stopped', 'gemma-4-e2b', 'gemma-4-e2b'))
+
+            # 1) Removing active E2B while fitting E4B and oversized 26B remain: fitting fallback E4B still persists
+            self.assertEqual(s.remove_ai('gemma-4-e2b')['removed'], 'gemma-4-e2b')
+            for t in list(threading.enumerate()):
+                if t.name in ('local-ai-switch', 'local-ai-rediscover'):
+                    t.join(5)
+            st_fit = local.status()
+            self.assertEqual(st_fit['state'], 'stopped')
+            self.assertEqual(st_fit['selected'], 'gemma-4-e4b')
+            self.assertEqual(st_fit['id'], 'gemma-4-e4b')
+            self.assertEqual(local.saved.get('model'), 'gemma-4-e4b')
+            self.assertEqual(json.loads(state_path.read_text(encoding='utf-8')).get('model'), 'gemma-4-e4b')
+            self.assertEqual(s.current_info()['model'], 'gemma-4-e4b')
+
+            # 2) Removing active E4B so ONLY oversized 26B remains, and letting scheduled Local.discover() finish:
+            #    saved/selected stays clear (None), while attempted 26B spec, too_big warning, and file on disk remain
+            self.assertEqual(s.remove_ai('gemma-4-e4b')['removed'], 'gemma-4-e4b')
+            rediscover_threads = [t for t in threading.enumerate() if t.name == 'local-ai-rediscover']
+            for t in rediscover_threads:
+                t.join(5)
+            # Also run a direct discover() if the background thread finished before enumeration, to prove idempotence
+            if local.state != 'too_big':
+                local.discover()
+
+            st_big = local.status()
+            self.assertIsNone(local.saved.get('model'))
+            self.assertNotIn('model', json.loads(state_path.read_text(encoding='utf-8')))
+            self.assertIsNone(st_big['selected'])
+            self.assertIsNone(s._saved_library_model())
+            self.assertIsNone(s.current_info()['model'])
+            self.assertEqual(s.current_info()['models'], ['gemma-4-26b-a4b'])
+            self.assertEqual(st_big['id'], 'gemma-4-26b-a4b')
+            self.assertEqual(st_big['state'], 'too_big')
+            self.assertIn('memory', st_big['message'].lower())
+            self.assertEqual([x['id'] for x in st_big['installed']], ['gemma-4-26b-a4b'])
+            self.assertTrue(p_26b.is_file())
+            self.assertEqual(p_26b.read_bytes(), self.b_26b)
 
 
 @unittest.skipUnless(shutil.which('node'), 'needs Node')
